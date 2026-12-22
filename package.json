@@ -1,0 +1,37 @@
+{
+  "name": "mercantile",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {
+    "node": ">=24.22.1"
+  },
+  "scripts": {
+    "dev": "node --watch server/index.ts",
+    "start": "node server/index.ts --production",
+    "build": "pnpm check && vite build",
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "5.3.1",
+    "@fontsource-variable/fraunces": "5.3.2",
+    "express": "5.3.0",
+    "lucide-react": "1.95.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2",
+    "vite": "8.4.5"
+  }
+}
