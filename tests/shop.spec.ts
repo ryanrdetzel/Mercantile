@@ -3,7 +3,7 @@ test('filter, inspect and order coffee for pickup on mobile', async ({ page }) =
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await page.getByRole('button', { name: 'Light', exact: true }).click();
-  await page.getByRole('searchbox').fill('jasmine');
+  await page.getByRole('searchbox').fill('Ethiopia Guji');
   await expect(page.locator('article')).toHaveCount(1);
   await page.getByText('Ethiopia Guji').click();
   await expect(page.getByRole('dialog')).toContainText('Guji, Ethiopia');
@@ -28,12 +28,21 @@ test('filter, inspect and order coffee for pickup on mobile', async ({ page }) =
   await expect(page.getByRole('alert')).toContainText('Incorrect');
   await page.getByLabel('Staff password').fill('local-browser-session');
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page.locator('article')).toContainText('2 × Ethiopia Guji');
-  await page.getByText('Mark ready').click();
-  await page.getByText('Mark collected').click();
-  await expect(page.locator('article')).toContainText('Collected');
+  const order = page.locator('article').filter({ hasText: 'casey@example.com' });
+  await expect(order).toContainText('2 × Ethiopia Guji');
+  await order.getByText('Mark ready').click();
+  await order.getByText('Mark collected').click();
+  await expect(order).toContainText('Collected');
+  await order.getByLabel('Refund in dollars').fill('3.25');
+  page.once('dialog', (d) => d.accept());
+  await order.getByText('Record refund').click();
+  await expect(order).toContainText('Net $38.75');
+  await page.getByText('Older orders').click();
+  await expect(order).toHaveCount(0);
+  await page.getByText('Latest orders').click();
+  await expect(order).toContainText('Refunded $3.25');
   await page.getByText('Inventory', { exact: true }).click();
-  const stock = page.getByLabel('Ethiopia Guji');
+  const stock = page.getByLabel('Ethiopia Guji', { exact: true });
   await expect(stock).toHaveValue('16');
   await stock.fill('0');
   await page.locator('form').filter({ has: stock }).getByText('Save').click();
@@ -41,5 +50,7 @@ test('filter, inspect and order coffee for pickup on mobile', async ({ page }) =
   await page.getByText('Sign out').click();
   await expect(page.getByLabel('Staff password')).toBeVisible();
   await page.goto('/');
-  await expect(page.getByText('Sold out')).toBeDisabled();
+  await expect(
+    page.locator('article').filter({ hasText: 'Ethiopia Guji' }).getByText('Sold out'),
+  ).toBeDisabled();
 });

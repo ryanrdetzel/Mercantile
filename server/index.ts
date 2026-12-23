@@ -31,7 +31,7 @@ app.use(
     }
     next();
   },
-  express.json({ limit: '16kb' }),
+  express.json({ limit: '64kb' }),
 );
 app.get('/api/products', (_, res) => res.json(store.products()));
 app.post('/api/orders', (req, res) => res.status(201).json(store.checkout(req.body)));
@@ -50,7 +50,14 @@ app.use('/api/staff', (req, res, next) => {
   next();
 });
 app.post('/api/staff/logout', (_, res) => res.clearCookie('staff', { path: '/api/staff' }).json(true));
-app.get('/api/staff/orders', (_, res) => res.json(store.orders()));
+app.get('/api/staff/orders', (req, res) => {
+  const before = req.query.before;
+  res.json(store.orders(before === undefined ? undefined : Number(before)));
+});
+app.post('/api/staff/orders/:id/refunds', (req, res) => {
+  store.refund(Number(req.params.id), req.body?.amount);
+  res.json(true);
+});
 app.patch('/api/staff/orders/:id', (req, res) =>
   res.json(store.updateOrder(Number(req.params.id), req.body?.status)),
 );

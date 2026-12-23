@@ -12,8 +12,13 @@ export default function Staff({
   const [issue, setIssue] = useState('');
   const [stock, setStock] = useState(false);
   const [notice, say] = useState('');
-  async function load() {
-    setOrders(await api<Order[]>('staff/orders'));
+  const [cursor, setCursor] = useState<number>();
+  const [end, setEnd] = useState(false);
+  async function load(before?: number) {
+    const page = await api<Order[]>('staff/orders' + (before ? '?before=' + before : ''));
+    setOrders(page);
+    setCursor(before);
+    setEnd(page.length < 50);
     await refresh();
   }
   useEffect(() => {
@@ -24,7 +29,7 @@ export default function Staff({
     say('');
     try {
       await action?.();
-      await load();
+      await load(action ? cursor : undefined);
       say(message);
     } catch (e) {
       setIssue((e as Error).message);
@@ -120,6 +125,49 @@ export default function Staff({
                     </div>
                   ))}
                   <strong>Total {money(o.total)}</strong>
+                  {o.paid > 0 && (
+                    <div>
+                      Paid {money(o.paid)} · Refunded {money(o.refunded)} · Net{' '}
+                      {money(o.paid - o.refunded)}
+                    </div>
+                  )}
+                  {o.paid > o.refunded && (
+                    <form
+                      className="line"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const form = e.currentTarget;
+                        const amount = Math.round(Number(new FormData(form).get('amount')) * 100);
+                        if (
+                          !confirm(
+                            'Record a cash refund of ' + money(amount) + ' for order #' + o.id + '?',
+                          )
+                        )
+                          return;
+                        const button = form.querySelector('button')!;
+                        button.disabled = true;
+                        await act(
+                          () => api('staff/orders/' + o.id + '/refunds', { amount }),
+                          'Refund recorded.',
+                        );
+                        form.reset();
+                        button.disabled = false;
+                      }}
+                    >
+                      <label>
+                        Refund in dollars
+                        <input
+                          type="number"
+                          name="amount"
+                          min="0.01"
+                          max={(o.paid - o.refunded) / 100}
+                          step="0.01"
+                          required
+                        />
+                      </label>
+                      <button className="add">Record refund</button>
+                    </form>
+                  )}
                   {(o.status === 'Received' || o.status === 'Ready') && (
                     <div className="row">
                       <button
@@ -142,7 +190,17 @@ export default function Staff({
               );
             })
           ) : (
-            <p>No pickup orders yet.</p>
+            <p>{cursor ? 'No older orders.' : 'No pickup orders yet.'}</p>
+          )}
+          {!stock && (
+            <div className="row">
+              {cursor && <button onClick={() => act()}>Latest orders</button>}
+              {!end && (
+                <button onClick={() => load(orders.at(-1)?.id).catch((e) => setIssue(e.message))}>
+                  Older orders
+                </button>
+              )}
+            </div>
           )}
         </>
       )}

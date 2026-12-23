@@ -9,6 +9,10 @@
   },
   "scripts": {
     "dev": "node --watch server/index.ts",
+    "db:init": "node server/db.ts init",
+    "db:seed": "node server/db.ts seed",
+    "db:reset": "node server/db.ts reset",
+    "db:check": "node server/db.ts check",
     "start": "node server/index.ts --production",
     "build": "pnpm check && vite build",
     "check": "tsc --noEmit",

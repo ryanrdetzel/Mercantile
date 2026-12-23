@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { Order, Product } from '../shared.ts';
+import { initialize } from './database.ts';
+import type { profiles } from './seed.ts';
 
 type OrderStatus = Order['status'];
 
@@ -12,81 +14,6 @@ export class ShopError extends Error {
   }
 }
 
-const seeds: Product[] = [
-  {
-    id: 1,
-    name: 'Daybreak Blend',
-    origin: 'Brazil & Guatemala',
-    roast: 'Medium',
-    notes: 'Milk chocolate, almond, honey',
-    price: 1600,
-    stock: 24,
-  },
-  {
-    id: 2,
-    name: 'Ethiopia Guji',
-    origin: 'Guji, Ethiopia',
-    roast: 'Light',
-    notes: 'Blueberry, jasmine, bergamot',
-    price: 2100,
-    stock: 18,
-  },
-  {
-    id: 3,
-    name: 'Nightfall',
-    origin: 'Sumatra, Indonesia',
-    roast: 'Dark',
-    notes: 'Dark chocolate, cedar, molasses',
-    price: 1700,
-    stock: 20,
-  },
-  {
-    id: 4,
-    name: 'Colombia Huila',
-    origin: 'Huila, Colombia',
-    roast: 'Medium',
-    notes: 'Caramel, red apple, cocoa',
-    price: 1900,
-    stock: 16,
-  },
-  {
-    id: 5,
-    name: 'Kenya Kirinyaga',
-    origin: 'Kirinyaga, Kenya',
-    roast: 'Light',
-    notes: 'Blackcurrant, citrus, hibiscus',
-    price: 2300,
-    stock: 12,
-  },
-  {
-    id: 6,
-    name: 'Guatemala Huehuetenango',
-    origin: 'Huehuetenango, Guatemala',
-    roast: 'Medium',
-    notes: 'Toffee, orange, hazelnut',
-    price: 2000,
-    stock: 15,
-  },
-  {
-    id: 7,
-    name: 'Evening Decaf',
-    origin: 'Cauca, Colombia',
-    roast: 'Decaf',
-    notes: 'Brown sugar, plum, cocoa',
-    price: 1800,
-    stock: 14,
-  },
-  {
-    id: 8,
-    name: 'House Decaf',
-    origin: 'Brazil, Colombia',
-    roast: 'Decaf',
-    notes: 'Chocolate, walnut, caramel',
-    price: 1600,
-    stock: 11,
-  },
-];
-
 function bad(message: string): never {
   throw new ShopError(message, 400);
 }
@@ -97,40 +24,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class Store {
   private db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(path: string, profile: keyof typeof profiles = 'standard') {
     this.db = new DatabaseSync(path);
-    this.db.exec(`
-      PRAGMA foreign_keys = ON;
-      CREATE TABLE IF NOT EXISTS products (
-        id INTEGER PRIMARY KEY, name TEXT NOT NULL, origin TEXT NOT NULL,
-        roast TEXT NOT NULL, notes TEXT NOT NULL, price INTEGER NOT NULL, stock INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS orders (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL,
-        createdAt TEXT NOT NULL, status TEXT NOT NULL, total INTEGER NOT NULL,
-        key TEXT NOT NULL UNIQUE, request TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS order_items (
-        orderId INTEGER NOT NULL REFERENCES orders(id), productId INTEGER NOT NULL,
-        quantity INTEGER NOT NULL, name TEXT NOT NULL, price INTEGER NOT NULL
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS order_product ON order_items(orderId, productId);
-    `);
-    const count = this.db.prepare('SELECT COUNT(*) AS count FROM products').get() as { count: number };
-    if (count.count === 0) {
-      const insert = this.db.prepare(
-        'INSERT INTO products (id,name,origin,roast,notes,price,stock) VALUES (?,?,?,?,?,?,?)',
-      );
-      for (const product of seeds)
-        insert.run(
-          product.id,
-          product.name,
-          product.origin,
-          product.roast,
-          product.notes,
-          product.price,
-          product.stock,
-        );
+    try {
+      initialize(this.db, profile);
+    } catch (error) {
+      this.db.close();
+      throw error;
     }
   }
 
@@ -140,16 +40,26 @@ export class Store {
       .all() as unknown as Product[];
   }
 
-  orders(): Order[] {
-    return this.readOrders();
+  orders(before?: number): Order[] {
+    if (before !== undefined && (!Number.isSafeInteger(before) || before < 1))
+      bad('Invalid order cursor');
+    return this.readOrders(undefined, before);
   }
 
-  private readOrders(id?: number): Order[] {
+  private readOrders(id?: number, before?: number): Order[] {
     const query = this.db.prepare(
-      'SELECT id,name,email,createdAt,status,total FROM orders ' +
-        (id === undefined ? 'ORDER BY id DESC' : 'WHERE id = ?'),
+      `SELECT id,name,email,createdAt,status,total,
+        coalesce((SELECT amount FROM payments WHERE orderId = orders.id),0) AS paid,
+        coalesce((SELECT sum(amount) FROM refunds WHERE orderId = orders.id),0) AS refunded
+      FROM orders ` +
+        (id !== undefined
+          ? 'WHERE id = ?'
+          : before !== undefined
+            ? 'WHERE id < ? ORDER BY id DESC LIMIT 50'
+            : 'ORDER BY id DESC LIMIT 50'),
     );
-    const rows = (id === undefined ? query.all() : query.all(id)) as unknown as Order[];
+    const parameter = id ?? before;
+    const rows = (parameter === undefined ? query.all() : query.all(parameter)) as unknown as Order[];
     const items = this.db.prepare(
       'SELECT productId,quantity,name,price FROM order_items WHERE orderId = ? ORDER BY rowid',
     );
@@ -170,7 +80,7 @@ export class Store {
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)
     )
       bad('Invalid idempotency key');
-    if (!Array.isArray(items) || items.length < 1 || items.length > 8) bad('Invalid items');
+    if (!Array.isArray(items) || items.length < 1 || items.length > 1000) bad('Invalid items');
     const quantities = new Map<number, number>();
     for (const line of items) {
       if (!isRecord(line)) bad('Invalid item');
@@ -215,22 +125,32 @@ export class Store {
         total += product.price * quantity;
         snapshots.push({ productId, quantity, name: product.name, price: product.price });
       }
-      for (const line of snapshots)
-        this.db
-          .prepare('UPDATE products SET stock = stock - ? WHERE id = ?')
-          .run(line.quantity, line.productId);
       const now = new Date().toISOString();
+      const customerEmail = email.trim().toLowerCase();
+      this.db
+        .prepare('INSERT INTO customers (name,email) VALUES (?,?) ON CONFLICT(email) DO NOTHING')
+        .run(name.trim(), customerEmail);
+      const customer = this.db
+        .prepare('SELECT id FROM customers WHERE email = ?')
+        .get(customerEmail) as { id: number };
       const result = this.db
         .prepare(
-          "INSERT INTO orders (name,email,createdAt,status,total,key,request) VALUES (?,?,?,'Received',?,?,?)",
+          "INSERT INTO orders (name,email,createdAt,status,total,key,request,customerId) VALUES (?,?,?,'Received',?,?,?,?)",
         )
-        .run(name.trim(), email.trim().toLowerCase(), now, total, key, canonical);
+        .run(name.trim(), customerEmail, now, total, key, canonical, customer.id);
       const id = Number(result.lastInsertRowid);
       const insertItem = this.db.prepare(
         'INSERT INTO order_items (orderId,productId,quantity,name,price) VALUES (?,?,?,?,?)',
       );
-      for (const line of snapshots)
+      const deduct = this.db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
+      const movement = this.db.prepare(
+        "INSERT INTO inventory (productId,orderId,delta,reason,createdAt) VALUES (?,?,?,'sale',?)",
+      );
+      for (const line of snapshots) {
         insertItem.run(id, line.productId, line.quantity, line.name, line.price);
+        deduct.run(line.quantity, line.productId);
+        movement.run(line.productId, id, -line.quantity, now);
+      }
       this.db.exec('COMMIT');
       return {
         id,
@@ -239,6 +159,8 @@ export class Store {
         createdAt: now,
         status: 'Received',
         total,
+        paid: 0,
+        refunded: 0,
         items: snapshots,
       };
     } catch (error) {
@@ -262,12 +184,26 @@ export class Store {
         (row.status === 'Ready' && (next === 'Collected' || next === 'Cancelled'));
       if (!valid) throw new ShopError('Invalid order transition', 409);
       this.db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(next, id);
+      const now = new Date().toISOString();
+      if (next === 'Collected') {
+        this.db
+          .prepare(
+            'INSERT INTO payments (orderId,amount,createdAt) SELECT id,total,? FROM orders WHERE id = ?',
+          )
+          .run(now, id);
+      }
       if (next === 'Cancelled') {
         this.db
           .prepare(
             'UPDATE products SET stock = stock + (SELECT quantity FROM order_items WHERE orderId = ? AND productId = products.id) WHERE id IN (SELECT productId FROM order_items WHERE orderId = ?)',
           )
           .run(id, id);
+        this.db
+          .prepare(
+            `INSERT INTO inventory (productId,orderId,delta,reason,createdAt)
+           SELECT productId,orderId,quantity,'cancel',? FROM order_items WHERE orderId = ?`,
+          )
+          .run(now, id);
       }
       const [order] = this.readOrders(id);
       if (!order) throw new Error('Stored order missing');
@@ -283,13 +219,52 @@ export class Store {
     if (!Number.isSafeInteger(id) || id < 1) bad('Invalid product id');
     if (!Number.isSafeInteger(stock) || (stock as number) < 0 || (stock as number) > 9999)
       bad('Invalid stock');
-    const result = this.db
-      .prepare('UPDATE products SET stock = ? WHERE id = ?')
-      .run(stock as number, id);
-    if (result.changes === 0) throw new ShopError('Product not found', 404);
-    return this.db
-      .prepare('SELECT id,name,origin,roast,notes,price,stock FROM products WHERE id = ?')
-      .get(id) as unknown as Product;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const product = this.db
+        .prepare('SELECT id,name,origin,roast,notes,price,stock FROM products WHERE id = ?')
+        .get(id) as unknown as Product | undefined;
+      if (!product) throw new ShopError('Product not found', 404);
+      const delta = (stock as number) - product.stock;
+      if (delta !== 0) {
+        this.db.prepare('UPDATE products SET stock = ? WHERE id = ?').run(stock as number, id);
+        this.db
+          .prepare(
+            "INSERT INTO inventory (productId,orderId,delta,reason,createdAt) VALUES (?,NULL,?,'adjustment',?)",
+          )
+          .run(id, delta, new Date().toISOString());
+      }
+      this.db.exec('COMMIT');
+      return { ...product, stock: stock as number };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  refund(id: number, amount: unknown): void {
+    if (!Number.isSafeInteger(id) || id < 1) bad('Invalid order id');
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0)
+      bad('Invalid refund amount');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const order = this.db
+        .prepare(
+          `SELECT coalesce((SELECT amount FROM payments WHERE orderId = orders.id),0) -
+          coalesce((SELECT sum(amount) FROM refunds WHERE orderId = orders.id),0) AS remaining
+         FROM orders WHERE id = ?`,
+        )
+        .get(id) as { remaining: number } | undefined;
+      if (!order) throw new ShopError('Order not found', 404);
+      if (amount > order.remaining) throw new ShopError('Refund exceeds remaining payment', 409);
+      this.db
+        .prepare('INSERT INTO refunds (orderId,amount,createdAt) VALUES (?,?,?)')
+        .run(id, amount, new Date().toISOString());
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   close(): void {

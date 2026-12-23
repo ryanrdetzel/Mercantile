@@ -9,6 +9,8 @@ export type Product = {
 };
 export type Line = { productId: number; quantity: number };
 export type Order = {
+  paid: number;
+  refunded: number;
   id: number;
   name: string;
   email: string;
