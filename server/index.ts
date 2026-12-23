@@ -76,7 +76,10 @@ if (process.argv.includes('--production')) {
   app.get('/staff', (_, res) => res.sendFile(resolve('dist/index.html')));
 } else {
   const vite = await import('vite');
-  const dev = await vite.createServer({ server: { middlewareMode: true, ws: { server: http } } });
+  const dev = await vite.createServer({
+    configLoader: 'native',
+    server: { middlewareMode: true, ws: { server: http } },
+  });
   app.use(dev.middlewares);
 }
 http.listen(port, '127.0.0.1', () => {
