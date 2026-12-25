@@ -59,6 +59,225 @@ test('checkout snapshots prices, deducts stock, and identical key retries are id
     assert.equal(store.orders().length, 1);
   }));
 
+test('checkout idempotency keys match valid UUIDs case-insensitively without side effects', () =>
+  setup((store, path) => {
+    const db = new DatabaseSync(path);
+    try {
+      const first = store.checkout(checkout());
+      const snapshot = () => ({
+        orders: store.orders(),
+        products: store.products(),
+        customers: db.prepare('SELECT id,name,email FROM customers ORDER BY id').all().map((row) => ({ ...row })),
+        inventory: db
+          .prepare('SELECT id,productId,orderId,delta,reason,createdAt FROM inventory ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+      });
+      const before = snapshot();
+      for (const key of [
+        'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+        'aAaAaAaA-AaAa-4aAa-8aAa-AaAaAaAaAaAa',
+      ]) {
+        assert.deepEqual(store.checkout({ ...checkout(), key }), first);
+        assert.deepEqual(snapshot(), before);
+      }
+      assert.deepEqual(
+        store.checkout({
+          name: '  Ada Lovelace  ',
+          email: 'ADA@EXAMPLE.COM',
+          items: [{ productId: 1, quantity: 2 }],
+          key: 'AAAAaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        }),
+        first,
+      );
+      assert.deepEqual(snapshot(), before);
+      for (const changed of [
+        checkout('aaaaaaaa-AAAA-4aaa-8aaa-aaaaaaaaaaaa', [{ productId: 1, quantity: 3 }]),
+        { ...checkout(), key: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', name: 'Grace Hopper' },
+        { ...checkout(), key: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', email: 'grace@example.com' },
+        checkout('AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', [{ productId: 2, quantity: 2 }]),
+      ])
+        expectShopError(() => store.checkout(changed), 409);
+      assert.deepEqual(snapshot(), before);
+    } finally {
+      db.close();
+    }
+  }));
+
+test('checkout accepts uppercase and mixed-case UUIDs and rejects malformed keys', () =>
+  setup((store, path) => {
+    const key = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+    const order = store.checkout(checkout(key));
+    assert.equal(order.id, 1);
+    assert.equal(store.products()[0]?.stock, 22);
+    for (const variant of [key.toLowerCase(), 'AaAaAaAa-AaAa-4aAa-8aAa-AaAaAaAaAaAa', key])
+      assert.deepEqual(store.checkout(checkout(variant)), order);
+    const db = new DatabaseSync(path);
+    try {
+      assert.equal(db.prepare('SELECT key FROM orders WHERE id = ?').get(order.id)?.key, key);
+      assert.equal(db.prepare('SELECT count(*) AS count FROM orders').get()?.count, 1);
+    } finally {
+      db.close();
+    }
+    for (const invalid of [
+      '',
+      'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA',
+      'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA ',
+      'GGGGGGGG-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+      'AAAAAAAA-AAAA-9AAA-8AAA-AAAAAAAAAAAA',
+      'AAAAAAAA-AAAA-4AAA-CAAA-AAAAAAAAAAAA',
+    ])
+      expectShopError(() => store.checkout(checkout(invalid, [{ productId: 1, quantity: 1 }])), 400);
+    assert.equal(store.orders().length, 1);
+    assert.equal(store.products()[0]?.stock, 22);
+  }));
+
+test('legacy mixed-case idempotency keys resolve without rewriting stored data', () =>
+  setup((store, path) => {
+    const db = new DatabaseSync(path);
+    try {
+      const key = 'AaAaAaAa-AaAa-4aAa-8aAa-AaAaAaAaAaAa';
+      const canonical = JSON.stringify({
+        name: 'Ada Lovelace',
+        email: 'ada@example.com',
+        items: [[1, 2]],
+      });
+      db.prepare(
+        'INSERT INTO orders (name,email,createdAt,status,total,key,request,customerId) VALUES (?,?,?,?,?,?,?,NULL)',
+      ).run(
+        'Ada Lovelace',
+        'ada@example.com',
+        '2026-01-01T00:00:00.000Z',
+        'Received',
+        3200,
+        key,
+        canonical,
+      );
+      const { id } = db.prepare('SELECT last_insert_rowid() AS id').get() as { id: number };
+      db.prepare(
+        'INSERT INTO order_items (orderId,productId,quantity,name,price) VALUES (?,?,?,?,?)',
+      ).run(id, 1, 2, 'Legacy Blend', 1600);
+      const before = {
+        orders: db
+          .prepare('SELECT id,name,email,createdAt,status,total,key,request,customerId FROM orders ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+        items: db
+          .prepare('SELECT orderId,productId,quantity,name,price FROM order_items ORDER BY rowid')
+          .all()
+          .map((row) => ({ ...row })),
+        products: store.products(),
+        inventory: db
+          .prepare('SELECT id,productId,orderId,delta,reason,createdAt FROM inventory ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+      };
+      const expected = store.checkout({ ...checkout(), key });
+      assert.equal(expected.id, id);
+      assert.equal(expected.total, 3200);
+      assert.deepEqual(expected.items, [
+        { productId: 1, quantity: 2, name: 'Legacy Blend', price: 1600 },
+      ]);
+      for (const variant of [key.toLowerCase(), key.toUpperCase(), key])
+        assert.deepEqual(store.checkout({ ...checkout(), key: variant }), expected);
+      assert.deepEqual(
+        db
+          .prepare('SELECT id,name,email,createdAt,status,total,key,request,customerId FROM orders ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+        before.orders,
+      );
+      assert.deepEqual(
+        db
+          .prepare('SELECT orderId,productId,quantity,name,price FROM order_items ORDER BY rowid')
+          .all()
+          .map((row) => ({ ...row })),
+        before.items,
+      );
+      assert.deepEqual(store.products(), before.products);
+      assert.deepEqual(
+        db
+          .prepare('SELECT id,productId,orderId,delta,reason,createdAt FROM inventory ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+        before.inventory,
+      );
+    } finally {
+      db.close();
+    }
+  }));
+
+test('legacy case-colliding idempotency keys are rejected as ambiguous even when details match', () =>
+  setup((store, path) => {
+    const db = new DatabaseSync(path);
+    try {
+      const upper = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+      const lower = upper.toLowerCase();
+      const requests = [
+        { name: 'Ada Lovelace', email: 'ada@example.com', items: [[1, 2]] },
+        { name: 'Grace Hopper', email: 'grace@example.com', items: [[1, 3]] },
+      ];
+      const insert = db.prepare(
+        'INSERT INTO orders (name,email,createdAt,status,total,key,request,customerId) VALUES (?,?,?,?,?,?,?,NULL)',
+      );
+      const insertItem = db.prepare(
+        'INSERT INTO order_items (orderId,productId,quantity,name,price) VALUES (?,?,?,?,?)',
+      );
+      const keys = [upper, lower];
+      for (let index = 0; index < keys.length; index++) {
+        const request = requests[index]!;
+        insert.run(
+          request.name,
+          request.email,
+          `2026-01-0${index + 1}T00:00:00.000Z`,
+          'Received',
+          1600 * request.items[0]![1]!,
+          keys[index]!,
+          JSON.stringify(request),
+        );
+        const { id } = db.prepare('SELECT last_insert_rowid() AS id').get() as { id: number };
+        insertItem.run(id, 1, request.items[0]![1]!, 'Daybreak Blend', 1600);
+      }
+      const snapshot = () => ({
+        orders: db
+          .prepare('SELECT id,name,email,createdAt,status,total,key,request,customerId FROM orders ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+        items: db
+          .prepare('SELECT orderId,productId,quantity,name,price FROM order_items ORDER BY rowid')
+          .all()
+          .map((row) => ({ ...row })),
+        products: store.products(),
+        customers: db
+          .prepare('SELECT id,name,email FROM customers ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+        inventory: db
+          .prepare('SELECT id,productId,orderId,delta,reason,createdAt FROM inventory ORDER BY id')
+          .all()
+          .map((row) => ({ ...row })),
+      });
+      const before = snapshot();
+      const variants = [upper, lower, 'AaAaAaAa-AaAa-4aAa-8aAa-AaAaAaAaAaAa'];
+      for (const key of variants) {
+        expectShopError(() => store.checkout(checkout(key)), 409);
+        expectShopError(
+          () =>
+            store.checkout({
+              name: 'Grace Hopper',
+              email: 'grace@example.com',
+              items: [{ productId: 1, quantity: 3 }],
+              key,
+            }),
+          409,
+        );
+      }
+      assert.deepEqual(snapshot(), before);
+    } finally {
+      db.close();
+    }
+  }));
+
 test('rejects a reused key with different details and invalid checkout payloads', () =>
   setup((store) => {
     store.checkout(checkout());

@@ -21,17 +21,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+type StoredOrderKey = { id: number; request: string };
+
 export class Store {
   private db: DatabaseSync;
+  private dataVersion = -1;
+  private legacyKeys = new Map<string, StoredOrderKey[]>();
 
   constructor(path: string, profile: keyof typeof profiles = 'standard') {
     this.db = new DatabaseSync(path);
     try {
       initialize(this.db, profile);
+      this.refreshLegacyKeys();
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  private refreshLegacyKeys(): void {
+    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as {
+      data_version: number;
+    };
+    const rows = this.db
+      .prepare('SELECT id,key,request FROM orders WHERE key != lower(key)')
+      .all() as unknown as { id: number; key: string; request: string }[];
+    const legacyKeys = new Map<string, StoredOrderKey[]>();
+    for (const row of rows) {
+      const canonicalKey = row.key.toLowerCase();
+      const matches = legacyKeys.get(canonicalKey);
+      const entry = { id: row.id, request: row.request };
+      if (matches) matches.push(entry);
+      else legacyKeys.set(canonicalKey, [entry]);
+    }
+    this.legacyKeys = legacyKeys;
+    this.dataVersion = version;
+  }
+
+  private syncLegacyKeys(): void {
+    const { data_version: version } = this.db.prepare('PRAGMA data_version').get() as {
+      data_version: number;
+    };
+    if (version !== this.dataVersion) this.refreshLegacyKeys();
   }
 
   products(): Product[] {
@@ -105,8 +136,15 @@ export class Store {
     });
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const existing = this.db.prepare('SELECT id,request FROM orders WHERE key = ?').get(key) as
-        { id: number; request: string } | undefined;
+      this.syncLegacyKeys();
+      const normalizedKey = key.toLowerCase();
+      const indexed = this.db
+        .prepare('SELECT id,request FROM orders WHERE key = ?')
+        .get(normalizedKey) as StoredOrderKey | undefined;
+      const legacy = this.legacyKeys.get(normalizedKey) ?? [];
+      if ((indexed ? 1 : 0) + legacy.length > 1)
+        throw new ShopError('Ambiguous idempotency key', 409);
+      const existing = indexed ?? legacy[0];
       if (existing) {
         if (existing.request !== canonical) throw new ShopError('Idempotency key conflict', 409);
         const [order] = this.readOrders(existing.id);
@@ -152,6 +190,12 @@ export class Store {
         movement.run(line.productId, id, -line.quantity, now);
       }
       this.db.exec('COMMIT');
+      if (key !== normalizedKey) {
+        const entry = { id, request: canonical };
+        const matches = this.legacyKeys.get(normalizedKey);
+        if (matches) matches.push(entry);
+        else this.legacyKeys.set(normalizedKey, [entry]);
+      }
       return {
         id,
         name: name.trim(),
